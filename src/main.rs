@@ -42,7 +42,7 @@ fn main() -> ! {
     let mut led = Output::new(peripherals.GPIO8, Level::High, OutputConfig::default().with_drive_strength(DriveStrength::_40mA));
     let delay = Delay::new();
 
-    let freq = 120;
+    let freq = 240;
     let period = Duration::from_micros(1_000_000 / freq);
 
     let mut duty = 0.1f32;
@@ -58,6 +58,6 @@ fn main() -> ! {
         delay.delay_micros(off);
 
         loops = (loops + 1) % u64::MAX;
-        duty = ((((loops % 100) as f32 / 100.0) - 0.5) * 2.0).abs();
+        duty = ((((loops % freq) as f32 / freq as f32) - 0.5) * 2.0).abs();
     }
 }
