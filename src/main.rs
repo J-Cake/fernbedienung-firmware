@@ -1,84 +1,79 @@
 #![no_std]
 #![no_main]
+extern crate alloc;
 
-use core::cell::{LazyCell, OnceCell, RefCell};
+mod ble;
+
 use core::panic::PanicInfo;
-use esp_hal::delay::Delay;
-use esp_hal::gpio::{DriveMode, DriveStrength, Event, Input, InputConfig, Io, Pull};
-use esp_hal::gpio::Level;
-use esp_hal::gpio::Output;
-use esp_hal::gpio::OutputConfig;
-use esp_hal::interrupt::Priority::Priority1;
-use esp_hal::{handler, riscv};
-use esp_hal::interrupt::software::SoftwareInterruptControl;
-// For LEDC
-use esp_hal::ledc::channel::ChannelIFace;
-use esp_hal::ledc::timer::TimerIFace;
-use esp_hal::ledc::{LSGlobalClkSource, Ledc, LowSpeed, channel, timer};
-use esp_hal::riscv::_export::critical_section;
-use esp_hal::riscv::_export::critical_section::Mutex;
-use esp_hal::time::Rate;
+use esp_hal::{
+    riscv::_export::critical_section,
+    clock::CpuClock,
+    gpio::Pull,
+    gpio::OutputConfig,
+    gpio::Output,
+    gpio::Level,
+    gpio::Io,
+    gpio::InputConfig,
+    gpio::Input,
+    gpio::Event,
+    handler,
+    main,
+    riscv,
+    interrupt::software::SoftwareInterruptControl
+};
 use esp_println::println;
+use esp_radio::ble::controller::BleConnector;
+use trouble_host::prelude::*;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
-/// Der Panic-Handler ist eine Hardware-hinterlegte Funktion (eher Subroutine), die der Prozessor aufruft, wenn ein Panic (Notfallzustand) zustande kommt.
-/// Dessen Adresse ist in einem ROM oder in der Binärdatei hinterlegt und verändert sich im Laufe des Programms nicht.
-///
-/// Es dient den Zweck, z. B. Fehlerinformationen zugänglich zu machen, oder den Prozessor herunterzufahren.
-/// In unserem Fall ist das nicht notwendig, und wir "behandeln" den Notfall, indem wir einfach die CPU in einen Ruhezustand versetzen und dort bleiben.
-#[inline(never)]
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    loop {
-        // *Wait for Interrupt* versetzt die CPU in einen Ruhezustand bis eine Unterbrechung (Interrupt) passiert.
-        riscv::asm::wfi();
-    }
-}
-
-static LED: Mutex<RefCell<Option<Output>>> = Mutex::new(RefCell::new(None));
-
 #[handler]
 fn interrupt_handler() {
-    critical_section::with(|cs| {
-        LED.borrow(cs)
-            .borrow_mut()
-            .as_mut()
-            .expect("LED was not properly initialised")
-            .toggle();
-    });
+    println!("Interrupt!");
 
     unsafe {
         (*esp_hal::peripherals::GPIO::PTR).status_w1tc().write(|w| w.bits(1 << 9));
     }
 }
 
-#[esp_hal::main]
-fn main() -> ! {
-    // Initialisierung liest die verfügbaren Peripheriegeräte und bereitet sie vor
-    let config = esp_hal::Config::default();
-    let peripherals = esp_hal::init(config);
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    critical_section::with(|cs| {
+        println!("Panic! {:?}", info);
+        loop {
+            riscv::asm::wfi();
+        }
+    })
+}
 
+#[esp_rtos::main]
+async fn main(spawner: embassy_executor::Spawner) -> ! {
+    let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
+    let peripherals = esp_hal::init(config);
     let mut io = Io::new(peripherals.IO_MUX);
     io.set_interrupt_handler(interrupt_handler);
 
-    // Ein GPIO Pin (General-Purpose Input/Output) muss in den richtigen Modus gesetzt werden.
-    // In diesem Fall ist die LED auf der Entwicklungsplatine auf GPIO 8 und muss in den Ausgabemodus gesetzt werden.
-    // Gleichzeitig geben wir es dem Standardwert HOCH (an)
-    let mut button = Input::new(peripherals.GPIO9, InputConfig::default()
-        .with_pull(Pull::Up));
+    esp_alloc::heap_allocator!(size: 72 * 1024);
 
-    critical_section::with(|cs| {
-        LED.borrow(cs).replace(Some(Output::new(peripherals.GPIO8, Level::High, OutputConfig::default().with_drive_strength(DriveStrength::_40mA))));
-    });
+    let sw = SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
+    let timg0 = esp_hal::timer::timg::TimerGroup::new(peripherals.TIMG0);
+    esp_rtos::start(timg0.timer0, sw.software_interrupt0);
 
-    button.listen(Event::FallingEdge);
+    let radio_init = esp_radio::init().expect("Failed to initialize Wi-Fi/BLE controller");
 
-    if let Err(err) = esp_hal::interrupt::enable(esp_hal::peripherals::Interrupt::GPIO, Priority1) {
-        println!("Error: {err:?}");
-    }
+    let mut led = Output::new(peripherals.GPIO8, Level::High, OutputConfig::default().with_pull(Pull::Up));
+    let mut button = Input::new(peripherals.GPIO9, InputConfig::default().with_pull(Pull::Up));
+    button.listen(Event::RisingEdge);
+
+    let connector = BleConnector::new(&radio_init, peripherals.BT, Default::default())
+        .expect("Failed to initialize ble connector");
+
+    let ble_controller = ExternalController::<_, 20>::new(connector);
+    ble::run(ble_controller).await
+        .expect("Failed to start BLE stack");
 
     loop {
-        riscv::asm::wfi();
+        embassy_time::Timer::after_millis(150).await;
+        led.toggle();
     }
 }
