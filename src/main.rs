@@ -3,8 +3,11 @@
 extern crate alloc;
 
 mod ble;
+mod key;
 
+use alloc::vec::Vec;
 use core::panic::PanicInfo;
+use embassy_sync::once_lock::OnceLock;
 use esp_hal::{
     riscv::_export::critical_section,
     clock::CpuClock,
@@ -17,19 +20,27 @@ use esp_hal::{
     gpio::Input,
     gpio::Event,
     handler,
-    main,
     riscv,
     interrupt::software::SoftwareInterruptControl
 };
 use esp_println::println;
 use esp_radio::ble::controller::BleConnector;
 use trouble_host::prelude::*;
+use embassy_futures::join::join;
+use crate::key::{ButtonMap, BUTTON_MAP, INTERRUPT_NOTIFIER};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
 #[handler]
 fn interrupt_handler() {
-    println!("Interrupt!");
+    if let Some(button) = critical_section::with(|cs| BUTTON_MAP.borrow_ref(cs)
+        .as_ref()
+        .and_then(|btn| btn.get_interrupt_source().map(|(code, _)| code))) {
+        if INTERRUPT_NOTIFIER.try_send(button).is_err() {
+            INTERRUPT_NOTIFIER.try_receive().ok();
+            INTERRUPT_NOTIFIER.try_send(button).ok();
+        }
+    }
 
     unsafe {
         (*esp_hal::peripherals::GPIO::PTR).status_w1tc().write(|w| w.bits(1 << 9));
@@ -63,17 +74,20 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
     let mut led = Output::new(peripherals.GPIO8, Level::High, OutputConfig::default().with_pull(Pull::Up));
     let mut button = Input::new(peripherals.GPIO9, InputConfig::default().with_pull(Pull::Up));
-    button.listen(Event::RisingEdge);
+    button.listen(Event::AnyEdge);
+
+    critical_section::with(|cs| BUTTON_MAP.borrow_ref_mut(cs).replace(key::ButtonMap {
+        buttons: alloc::vec! [(0, button)]
+    }));
 
     let connector = BleConnector::new(&radio_init, peripherals.BT, Default::default())
         .expect("Failed to initialize ble connector");
 
     let ble_controller = ExternalController::<_, 20>::new(connector);
-    ble::run(ble_controller).await
+    join(key::read_keys(), ble::run(ble_controller)).await.1
         .expect("Failed to start BLE stack");
 
     loop {
-        embassy_time::Timer::after_millis(150).await;
-        led.toggle();
+        riscv::asm::wfi();
     }
 }

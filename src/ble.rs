@@ -1,15 +1,11 @@
 use alloc::borrow::ToOwned;
 use alloc::format;
-use alloc::string::{String, ToString};
-use esp_hal::uart::IoError;
+use alloc::string::String;
 use trouble_host::prelude::*;
 use embassy_futures::join::join;
 use embassy_futures::select::select;
-use embassy_time::Timer;
 use esp_println::println;
-use esp_radio::ble::controller::BleConnector;
-use esp_radio::Controller as EspRadioController;
-use log::error;
+use crate::key::EVENT_QUEUE;
 
 const NAME: &str = env!("BROADCAST_NAME");
 
@@ -25,7 +21,7 @@ struct BatteryService {
     /// Battery Level
     #[descriptor(uuid = descriptors::VALID_RANGE, read, value = [0, 100])]
     #[descriptor(uuid = descriptors::MEASUREMENT_DESCRIPTION, name = "hello", read, value = "Battery Level")]
-    #[characteristic(uuid = characteristic::BATTERY_LEVEL, read, notify, value = 10)]
+    #[characteristic(uuid = characteristic::BATTERY_LEVEL, read, notify, value = 100)]
     level: u8,
     #[characteristic(uuid = "408813df-5dd4-1f87-ec11-cdb001100000", write, read, notify)]
     status: bool,
@@ -47,7 +43,7 @@ pub(crate) async fn run<'controller>(controller: impl Controller) -> Result<(), 
         appearance: &appearance::power_device::GENERIC_POWER_DEVICE,
     }))?;
 
-    let res = join(bluetooth_services(host.runner), handle_connections(&mut host.peripheral, &server)).await;
+    join(bluetooth_services(host.runner), handle_connections(&mut host.peripheral, &server)).await;
 
     Ok(())
 }
@@ -129,6 +125,15 @@ async fn drive_hci_events(server: &Server<'_>, connection: &GattConnection<'_, '
 
 async fn worker() {
     loop {
-        Timer::after_secs(10).await;
+        // Read battery level
+        // Check for keyboard presses
+
+        let button = EVENT_QUEUE.receive().await;
+        println!("Button pressed: {:?}", button);
+
+        // match select(EVENT_QUEUE.receive(), Timer::after_secs(10)).await {
+        //     Either::First(button) => println!("Button pressed: {:?}", button),
+        //     Either::Second(_) => {  },
+        // }
     }
 }
