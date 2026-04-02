@@ -1,12 +1,15 @@
+use crate::key::KEY_QUEUE;
+use crate::MapStorageRegion;
 use alloc::borrow::ToOwned;
 use alloc::format;
-use alloc::string::{String, ToString};
-use trouble_host::prelude::*;
+use alloc::string::String;
+use alloc::vec::Vec;
 use embassy_futures::join::join;
 use embassy_futures::select::select;
-use esp_hal::riscv::_export::critical_section;
 use esp_println::println;
-use crate::key::{ButtonMap, ButtonState, BUTTON_MAP, EVENT_QUEUE};
+use trouble_host::prelude::*;
+
+// --- Definitionen ---
 
 const NAME: &str = env!("BROADCAST_NAME");
 
@@ -29,10 +32,8 @@ struct BatteryService {
 }
 
 static DESC: [u8; 67] = [
-    5u8, 1u8, 9u8, 6u8, 161u8, 1u8, 5u8, 7u8, 25u8, 224u8, 41u8, 231u8, 21u8, 0u8, 37u8, 1u8, 117u8, 1u8, 149u8, 8u8,
-    129u8, 2u8, 21u8, 0u8, 38u8, 255u8, 0u8, 117u8, 8u8, 149u8, 1u8, 129u8, 3u8, 5u8, 8u8, 25u8, 1u8, 41u8, 5u8, 37u8,
-    1u8, 117u8, 1u8, 149u8, 5u8, 145u8, 2u8, 149u8, 3u8, 145u8, 3u8, 5u8, 7u8, 25u8, 0u8, 41u8, 221u8, 38u8, 255u8,
-    0u8, 117u8, 8u8, 149u8, 6u8, 129u8, 0u8, 192u8,
+    5u8, 1u8, 9u8, 6u8, 161u8, 1u8, 5u8, 7u8, 25u8, 224u8, 41u8, 231u8, 21u8, 0u8, 37u8, 1u8, 117u8, 1u8, 149u8, 8u8, 129u8, 2u8, 21u8, 0u8, 38u8, 255u8, 0u8, 117u8, 8u8, 149u8, 1u8, 129u8, 3u8, 5u8, 8u8, 25u8, 1u8, 41u8, 5u8, 37u8, 1u8, 117u8, 1u8,
+    149u8, 5u8, 145u8, 2u8, 149u8, 3u8, 145u8, 3u8, 5u8, 7u8, 25u8, 0u8, 41u8, 221u8, 38u8, 255u8, 0u8, 117u8, 8u8, 149u8, 6u8, 129u8, 0u8, 192u8,
 ];
 
 #[gatt_service(uuid = service::HUMAN_INTERFACE_DEVICE)]
@@ -59,10 +60,17 @@ pub(crate) struct HidService {
 }
 
 struct RamBonds {
-    bonds: heapless::Vec<(Address, BondInformation), 4>,
+    bonds: Vec<(Address, BondInformation)>,
 }
 
-pub(crate) async fn run<'controller>(controller: impl Controller, mut rng: esp_hal::rng::Trng) -> Result<(), String> {
+// --- Der eigentliche Zauber ---
+
+/// Bluetooth System
+///
+/// Diese Funktion ist der Eintrittspunkt für das Bluetoothsystem.
+/// Hier werden die notwendigen Aufgaben sowie regelmäßige Akkustandsmeldungen, Lauschen auf Ereignisse und Botschaften und die Übermittlung von Knopfdrücke angetrieben
+pub(crate) async fn run(controller: impl Controller, mut rng: esp_hal::rng::Trng, map: &mut MapStorageRegion<'_>) -> Result<(), String> {
+    // Die MAC Adresse soll einzigartig sein. Die kann man aber hier definieren oder von der Hardware auslesen lassen.
     let addr = Address::random([0xea, 0xea, 0xea, 0xea, 0xea, 0xea]);
     let mut resources = HostResources::<DefaultPacketPool, 1, 2>::new();
     let mut stack = trouble_host::new(controller, &mut resources)
@@ -78,16 +86,19 @@ pub(crate) async fn run<'controller>(controller: impl Controller, mut rng: esp_h
 
     let mut host = stack.build();
 
+    // GATT Server erstellen um verfügbare Daten zu definieren
     let server = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
         name: NAME,
         appearance: &appearance::human_interface_device::KEYBOARD,
     }))?;
 
+    // Bluetooth service und Arbeitsschleife gleichzeitig starten
     join(bluetooth_services(host.runner), handle_connections(&mut host.peripheral, &server)).await;
 
     Ok(())
 }
 
+/// Treibt Framework-ereignisse an. Notwendig damit Aufgaben gleichzeitig laufen können
 async fn bluetooth_services(mut runner: Runner<'_, impl Controller, DefaultPacketPool>) {
     loop {
         if let Err(e) = runner.run().await {
@@ -96,8 +107,13 @@ async fn bluetooth_services(mut runner: Runner<'_, impl Controller, DefaultPacke
     }
 }
 
+/// Verbindungsschleife:
+///
+/// Das Gerät ist bereit Verbindungen anzunehmen. Es schickt regeläßige Broadcasts mit Information zur Funktionalität heraus.
+/// Sobald eine Verbindung aufgebaut ist, wechsel in den Arbeitsmodus und agiere als Tastatur.
 async fn handle_connections<'values, 'server>(peripheral: &mut Peripheral<'values, impl Controller, DefaultPacketPool>, server: &'server Server<'values>) {
     loop {
+        // Schicke Broadcast heraus
         let dev = match advertise(peripheral, server).await {
             Ok(dev) => dev,
             Err(err) => {
@@ -106,25 +122,33 @@ async fn handle_connections<'values, 'server>(peripheral: &mut Peripheral<'value
             }
         };
 
+        // Frage Kopplung an. Ermöglicht schnellere Widerverbindung und verschlüsselte Kommunikation
         if let Err(err) = dev.raw().set_bondable(true) {
             println!("[advertise]: Error setting bondable: {err:?}");
-            continue
+            continue;
         }
 
         println!("[advertise]: advertised and connected");
 
+        // Der Runner muss gleichzeitig laufen während des Workers um Ereignisse bearbeiten zu können.
+        // Es ist ja keine Einwegkommunikation.
         select(drive_hci_events(server, &dev), worker(server, &dev)).await;
     }
 }
 
+/// Bluetooth Verfügbarkeitsbroadcast
+///
+/// Ermöglicht, dass andere Geräte dieses Peripheriegerät erkennen und eine Verbindung erstellen.
 async fn advertise<'values, 'server>(peripheral: &mut Peripheral<'values, impl Controller, DefaultPacketPool>, server: &'server Server<'values>) -> Result<GattConnection<'values, 'server, DefaultPacketPool>, String> {
     let mut advertiser_data = [0; 31];
     let len = AdStructure::encode_slice(&[
         AdStructure::Flags(LE_GENERAL_DISCOVERABLE | BR_EDR_NOT_SUPPORTED),
         AdStructure::CompleteLocalName(NAME.as_bytes()),
+
+        // Kleiner Hinweis was das Gerät kann. Die Codes stehen für HID (Human-Interface Device)
         AdStructure::ServiceUuids16(&[[0x12, 0x18]]),
     ], &mut advertiser_data[..])
-        .map_err(|e| "Codec error".to_owned())?;
+    .map_err(|e| "Codec error".to_owned())?;
 
     let advertiser = peripheral
         .advertise(&Default::default(), Advertisement::ConnectableScannableUndirected {
@@ -134,7 +158,10 @@ async fn advertise<'values, 'server>(peripheral: &mut Peripheral<'values, impl C
         .await
         .map_err(|e| format!("Advertise error: {:?}", e))?;
 
-    let conn = advertiser.accept().await
+    // Verbindungsversuch annehmen und weitergeben
+    let conn = advertiser
+        .accept()
+        .await
         .map_err(|e| format!("Failed to accept connection: error: {:?}", e))?
         .with_attribute_server(server)
         .map_err(|e| format!("Advertise error: {:?}", e))?;
@@ -142,25 +169,37 @@ async fn advertise<'values, 'server>(peripheral: &mut Peripheral<'values, impl C
     Ok(conn)
 }
 
+/// Verarbeitet HCI Ereignisse (Host-Controller Interface - as Byte-protokoll hinter USB worauf sich Bluetooth aufbaut).
+///
+/// `trouble` abstrahiert uns einige Details wie das eigentliche Radioprotokoll.
+/// Was wir rausbekommen, ist eine asynchrone Funktion die blockiert bis ein Ereignis bereit zum Verarbeiten ist.
 async fn drive_hci_events(server: &Server<'_>, connection: &GattConnection<'_, '_, DefaultPacketPool>) -> Result<(), Error> {
     loop {
+        // Was ist's für ein Ereignis
         let event = match connection.next().await {
             GattConnectionEvent::Disconnected { reason } => {
                 println!("[GATT] disconnected: {reason:?}");
                 return Ok(());
             }
             GattConnectionEvent::Gatt { event: GattEvent::Read(event) } if event.handle() == server.battery_service.handle => {
-                println!("[GATT] Reading battery level: {level:?}", level=server.get(&server.battery_service.level));
+                // Akku auslesen (steht im Service drin. Wir brauchen nichts "auslesen", sondern nur den Wert zurückgeben, den wir schon kennen)
+                println!("[GATT] Reading battery level: {level:?}", level = server.get(&server.battery_service.level));
                 Some(GattEvent::Read(event))
             }
             GattConnectionEvent::Gatt { event: GattEvent::Write(event) } if event.handle() == server.battery_service.handle => {
-                println!("[GATT] Writing battery level: {level:?}", level=server.get(&server.battery_service.level));
+                // Akkuwert kann man nicht schreiben, aber zur Demo kann man's ja mal versuchen
+                println!("[GATT] Writing battery level: {level:?}", level = server.get(&server.battery_service.level));
                 Some(GattEvent::Write(event))
             }
-
-            _ => None
+            GattConnectionEvent::PairingComplete { bond, security_level } => {
+                // Kopplungsinformation in persistenten Speicher übertragen
+                continue;
+            }
+            _ => None,
         };
 
+        // Abschließend müssen wir der Zentrale zurückmelden, dass wir das Signal bekommen und ggf. verarbeitet haben.
+        // Passiert i.d.R. automatisch, aber ist trotzdem ein Best Practice, weil man sich explizid nicht auf das Verhalten des Frameworks verlassen soll.
         match event.map(GattEvent::accept) {
             Some(Ok(reply)) => reply.send().await,
             Some(Err(err)) => println!("[GATT] Error sending reply: {err:?}"),
@@ -169,15 +208,28 @@ async fn drive_hci_events(server: &Server<'_>, connection: &GattConnection<'_, '
     }
 }
 
+/// Eigene Arbeit.
+///
+/// Hier wird der Akkustand ermittelt, Tastendrücke versandt und Konfigurationsdaten eingelesen.
 async fn worker(server: &Server<'_>, connection: &GattConnection<'_, '_, DefaultPacketPool>) {
     loop {
-        // Read battery level
-        // Check for keyboard presses
+        // Warten auf Ereignis auf der Tastenreihe
+        let button = KEY_QUEUE.receive().await;
 
-        let button = EVENT_QUEUE.receive().await;
-        println!("Button pressed: {:?}", button);
+        // TODO: Akku regelmäßig auslesen
+        // TODO: Auf Konfigurationspush lauschen
 
-        let hid_report = [0x00, 0x00,
+        // Spezifische Bluetooth-verpackung
+        // Du kannst bis zu 6 Tasten gleichzeitig gedrückt haben.
+        // Dessen Tastennummern (Keycodes) werden hier als einzelne Bytes übermittelt.
+        //  - Das erste Byte ist eine Bitmaske der verschiedenen Modifikationstasten (Strg, Alt usw)
+        //  - Das zweite ist reserviert und muss/soll auf 0x00 stehen.
+        //  - Ab dann kommen die Tasten. Die werden aus der Konfig herausgelesen und brauchen keine weitere Verarbeitung.
+        // 0 wird vom Bluetooth Standard ignoriert und kann als Platzhalter verwendet.
+        // Also wenn wir ein `None` typ kriegen, den `.unwrap`pen, steht zum Ende dann eine `0`.
+        let hid_report = [
+            0x00,
+            0x00,
             button[0].unwrap_or_default(),
             button[1].unwrap_or_default(),
             button[2].unwrap_or_default(),
@@ -186,6 +238,7 @@ async fn worker(server: &Server<'_>, connection: &GattConnection<'_, '_, Default
             button[5].unwrap_or_default(),
         ];
 
+        // Keycodes abschicken
         server.hid_service.input_keyboard.notify(connection, &hid_report).await.ok();
     }
 }
