@@ -21,7 +21,7 @@ embassy-futures = "0.1.2"
 embassy-sync = { version = "0.7.2", features = [] }
 
 # Trouble Packages
-trouble-host = { version = "0.5.1", features = ["peripheral", "gatt", "derive", "trouble-host-macros"] }
+trouble-host = { version = "0.5.1", features = ["peripheral", "gatt", "derive", "trouble-host-macros", "security"] }
 
 # Other packages
 
@@ -29,3 +29,5 @@ static_cell = "2.1.1"
 thiserror = { version = "2.0.18", default-features = false }
 defmt = "1.0.1"
 log = "0.4.29"
+rand_core = "0.10.0"
+heapless = "0.8.0"

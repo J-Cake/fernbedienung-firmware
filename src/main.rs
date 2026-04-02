@@ -27,7 +27,8 @@ use esp_println::println;
 use esp_radio::ble::controller::BleConnector;
 use trouble_host::prelude::*;
 use embassy_futures::join::join;
-use crate::key::{ButtonMap, BUTTON_MAP, INTERRUPT_NOTIFIER};
+use esp_hal::rng::Rng;
+use crate::key::{ButtonMap, ButtonState, BUTTON_MAP, INTERRUPT_NOTIFIER};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -35,7 +36,10 @@ esp_bootloader_esp_idf::esp_app_desc!();
 fn interrupt_handler() {
     if let Some(button) = critical_section::with(|cs| BUTTON_MAP.borrow_ref(cs)
         .as_ref()
-        .and_then(|btn| btn.get_interrupt_source().map(|(code, _)| code))) {
+        .and_then(|btn| btn.get_interrupt_source().map(|(code, input)| match input.is_high() {
+            true => ButtonState::Up(code),
+            false => ButtonState::Down(code),
+        }))) {
         if INTERRUPT_NOTIFIER.try_send(button).is_err() {
             INTERRUPT_NOTIFIER.try_receive().ok();
             INTERRUPT_NOTIFIER.try_send(button).ok();
@@ -72,19 +76,23 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
     let radio_init = esp_radio::init().expect("Failed to initialize Wi-Fi/BLE controller");
 
+    let rng = esp_hal::rng::TrngSource::new(peripherals.RNG, peripherals.ADC1);
+    let rng = esp_hal::rng::Trng::try_new()
+        .expect("Failed to instantiate RNG");
+
     let mut led = Output::new(peripherals.GPIO8, Level::High, OutputConfig::default().with_pull(Pull::Up));
     let mut button = Input::new(peripherals.GPIO9, InputConfig::default().with_pull(Pull::Up));
     button.listen(Event::AnyEdge);
 
-    critical_section::with(|cs| BUTTON_MAP.borrow_ref_mut(cs).replace(key::ButtonMap {
-        buttons: alloc::vec! [(0, button)]
-    }));
+    ButtonMap::init(alloc::vec![
+        (0x04, button)
+    ]);
 
     let connector = BleConnector::new(&radio_init, peripherals.BT, Default::default())
         .expect("Failed to initialize ble connector");
 
     let ble_controller = ExternalController::<_, 20>::new(connector);
-    join(key::read_keys(), ble::run(ble_controller)).await.1
+    join(key::read_keys(), ble::run(ble_controller, rng)).await.1
         .expect("Failed to start BLE stack");
 
     loop {
