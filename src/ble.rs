@@ -3,15 +3,15 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use esp_hal::uart::IoError;
 use trouble_host::prelude::*;
-use embassy_futures::join::join_array as join;
-use embassy_futures::join::join as join2;
-use embassy_futures::select::select_array as select;
+use embassy_futures::join::join;
+use embassy_futures::select::select;
+use embassy_time::Timer;
 use esp_println::println;
 use esp_radio::ble::controller::BleConnector;
 use esp_radio::Controller as EspRadioController;
 use log::error;
 
-const NAME: &'static str = env!("BROADCAST_NAME");
+const NAME: &str = env!("BROADCAST_NAME");
 
 #[gatt_server]
 pub(crate) struct Server {
@@ -24,7 +24,7 @@ pub(crate) struct Server {
 struct BatteryService {
     /// Battery Level
     #[descriptor(uuid = descriptors::VALID_RANGE, read, value = [0, 100])]
-    #[descriptor(uuid = descriptors::MEASUREMENT_DESCRIPTION, name = "hello", read, value = "Battery Level", type = &'static str)]
+    #[descriptor(uuid = descriptors::MEASUREMENT_DESCRIPTION, name = "hello", read, value = "Battery Level")]
     #[characteristic(uuid = characteristic::BATTERY_LEVEL, read, notify, value = 10)]
     level: u8,
     #[characteristic(uuid = "408813df-5dd4-1f87-ec11-cdb001100000", write, read, notify)]
@@ -43,16 +43,16 @@ pub(crate) async fn run<'controller>(controller: impl Controller) -> Result<(), 
     let mut host = stack.build();
 
     let server = Server::new_with_config(GapConfig::Peripheral(PeripheralConfig {
-        name: "Homelab Fernbedienung",
+        name: NAME,
         appearance: &appearance::power_device::GENERIC_POWER_DEVICE,
     }))?;
 
-    let res = join2(bluetooth_services(host.runner), handle_connections(&mut host.peripheral, &server)).await;
+    let res = join(bluetooth_services(host.runner), handle_connections(&mut host.peripheral, &server)).await;
 
     Ok(())
 }
 
-async fn bluetooth_services(mut runner: Runner<'_, impl Controller, impl PacketPool>) {
+async fn bluetooth_services(mut runner: Runner<'_, impl Controller, DefaultPacketPool>) {
     loop {
         if let Err(e) = runner.run().await {
             panic!("[ble_task] error: {:?}", e);
@@ -60,11 +60,19 @@ async fn bluetooth_services(mut runner: Runner<'_, impl Controller, impl PacketP
     }
 }
 
-async fn handle_connections<'values, 'server>(peripheral: &mut Peripheral<'values, impl Controller, DefaultPacketPool>, server: &'server Server<'values>) -> ! {
+async fn handle_connections<'values, 'server>(peripheral: &mut Peripheral<'values, impl Controller, DefaultPacketPool>, server: &'server Server<'values>) {
     loop {
-        let dev = advertise(peripheral, server).await;
+        let dev = match advertise(peripheral, server).await {
+            Ok(dev) => dev,
+            Err(err) => {
+                println!("[advertise]: Error initiating connection: {err}");
+                continue;
+            }
+        };
 
         println!("[advertise] advertised and connected");
+
+        select(drive_hci_events(server, &dev), worker()).await;
     }
 }
 
@@ -84,12 +92,43 @@ async fn advertise<'values, 'server>(peripheral: &mut Peripheral<'values, impl C
         .await
         .map_err(|e| format!("Advertise error: {:?}", e))?;
 
-    // info!("[adv] advertising");
     let conn = advertiser.accept().await
         .map_err(|e| format!("Failed to accept connection: error: {:?}", e))?
         .with_attribute_server(server)
         .map_err(|e| format!("Advertise error: {:?}", e))?;
-    // info!("[adv] connection established");
 
     Ok(conn)
+}
+
+async fn drive_hci_events(server: &Server<'_>, connection: &GattConnection<'_, '_, DefaultPacketPool>) -> Result<(), Error> {
+    loop {
+        let event = match connection.next().await {
+            GattConnectionEvent::Disconnected { reason } => {
+                println!("[GATT] disconnected: {reason:?}");
+                return Ok(());
+            }
+            GattConnectionEvent::Gatt { event: GattEvent::Read(event) } if event.handle() == server.battery_service.handle => {
+                println!("[GATT] Reading battery level: {level:?}", level=server.get(&server.battery_service.level));
+                Some(GattEvent::Read(event))
+            }
+            GattConnectionEvent::Gatt { event: GattEvent::Write(event) } if event.handle() == server.battery_service.handle => {
+                println!("[GATT] Writing battery level: {level:?}", level=server.get(&server.battery_service.level));
+                Some(GattEvent::Write(event))
+            }
+
+            _ => None
+        };
+
+        match event.map(GattEvent::accept) {
+            Some(Ok(reply)) => reply.send().await,
+            Some(Err(err)) => println!("[GATT] Error sending reply: {err:?}"),
+            None => {}
+        }
+    }
+}
+
+async fn worker() {
+    loop {
+        Timer::after_secs(10).await;
+    }
 }
