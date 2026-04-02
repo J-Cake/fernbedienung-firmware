@@ -6,6 +6,4 @@ pub(crate) struct Config {
 
     /// Wie lange das Gerät im leichten Ruhezustand bleibt bevor es sich in tiefen Ruhezustand versetzt
     light_sleep_time: Duration,
-
-
 }

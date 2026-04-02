@@ -172,9 +172,7 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
 
     // Starte das Bluetoothsystem und lausche Knopfdrücke gleichzeitig ab
     join(key::read_keys(), ble::run(ble_controller, rng, &mut map))
-        .await
-        .1
-        .expect("Failed to start BLE stack");
+        .await.1.expect("Failed to start BLE stack");
 
     loop {
         riscv::asm::wfi();

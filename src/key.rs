@@ -1,13 +1,11 @@
 use alloc::vec::Vec;
-use core::cell::{OnceCell, RefCell};
+use core::cell::{RefCell};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex as AsyncMutex;
 use embassy_sync::channel::Channel;
-// use embassy_sync::once_lock::OnceLock;
 use esp_hal::gpio::Input;
 use esp_hal::riscv::_export::critical_section;
 use esp_hal::riscv::_export::critical_section::Mutex;
-use esp_println::{print, println};
 use crate::key;
 
 pub(crate) type ButtonCode = u8;
