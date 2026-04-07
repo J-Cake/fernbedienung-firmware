@@ -1,5 +1,4 @@
-use crate::key::KEY_QUEUE;
-use crate::MapStorageRegion;
+use crate::key::{read_keys, KEY_QUEUE};
 use alloc::borrow::ToOwned;
 use alloc::format;
 use alloc::string::String;
@@ -8,7 +7,8 @@ use embassy_futures::join::join;
 use embassy_futures::select::select;
 use esp_println::println;
 use trouble_host::prelude::*;
-
+use crate::storage;
+use crate::storage::{list_known_profiles, MapStorageRegion, StorageKey, StoredBondInformation};
 // --- Definitionen ---
 
 const NAME: &str = env!("BROADCAST_NAME");
@@ -73,16 +73,17 @@ pub(crate) async fn run(controller: impl Controller, mut rng: esp_hal::rng::Trng
     // Die MAC Adresse soll einzigartig sein. Die kann man aber hier definieren oder von der Hardware auslesen lassen.
     let addr = Address::random([0xea, 0xea, 0xea, 0xea, 0xea, 0xea]);
     let mut resources = HostResources::<DefaultPacketPool, 1, 2>::new();
-    let mut stack = trouble_host::new(controller, &mut resources)
+    let stack = trouble_host::new(controller, &mut resources)
         .set_random_address(addr)
         .set_random_generator_seed(&mut rng);
 
-    // let info = BondInformation::new(
-    //
-    // );
-    //
-    // stack.add_bond_information()
-    //     .map_err(|err| format!("Error initiating bond security: {err:?}"))?;
+    for profile in list_known_profiles(map).await {
+        println!("[BLE]: Successfully loaded bond {mac:?}", mac=profile.identity.bd_addr);
+
+        if let Err(err) = stack.add_bond_information(profile.into()) {
+            println!("[BLE]: Failed to load bond profile: {err:?}");
+        };
+    }
 
     let mut host = stack.build();
 
@@ -93,7 +94,10 @@ pub(crate) async fn run(controller: impl Controller, mut rng: esp_hal::rng::Trng
     }))?;
 
     // Bluetooth service und Arbeitsschleife gleichzeitig starten
-    join(bluetooth_services(host.runner), handle_connections(&mut host.peripheral, &server)).await;
+    join(bluetooth_services(host.runner), handle_connections(&mut host.peripheral, &server, map, |bond| {
+        stack.add_bond_information(bond).expect("[BLE]: Could not initialise bond information");
+    })).await;
+
 
     Ok(())
 }
@@ -111,7 +115,7 @@ async fn bluetooth_services(mut runner: Runner<'_, impl Controller, DefaultPacke
 ///
 /// Das Gerät ist bereit Verbindungen anzunehmen. Es schickt regeläßige Broadcasts mit Information zur Funktionalität heraus.
 /// Sobald eine Verbindung aufgebaut ist, wechsel in den Arbeitsmodus und agiere als Tastatur.
-async fn handle_connections<'values, 'server>(peripheral: &mut Peripheral<'values, impl Controller, DefaultPacketPool>, server: &'server Server<'values>) {
+async fn handle_connections<'values>(peripheral: &mut Peripheral<'values, impl Controller, DefaultPacketPool>, server: &'_ Server<'values>, storage: &mut MapStorageRegion<'_>, mut on_bond: impl FnMut(BondInformation)) {
     loop {
         // Schicke Broadcast heraus
         let dev = match advertise(peripheral, server).await {
@@ -132,7 +136,7 @@ async fn handle_connections<'values, 'server>(peripheral: &mut Peripheral<'value
 
         // Der Runner muss gleichzeitig laufen während des Workers um Ereignisse bearbeiten zu können.
         // Es ist ja keine Einwegkommunikation.
-        select(drive_hci_events(server, &dev), worker(server, &dev)).await;
+        select(drive_hci_events(server, &dev, storage, |bond| on_bond(bond)), worker(server, &dev)).await;
     }
 }
 
@@ -173,26 +177,36 @@ async fn advertise<'values, 'server>(peripheral: &mut Peripheral<'values, impl C
 ///
 /// `trouble` abstrahiert uns einige Details wie das eigentliche Radioprotokoll.
 /// Was wir rausbekommen, ist eine asynchrone Funktion die blockiert bis ein Ereignis bereit zum Verarbeiten ist.
-async fn drive_hci_events(server: &Server<'_>, connection: &GattConnection<'_, '_, DefaultPacketPool>) -> Result<(), Error> {
+async fn drive_hci_events(server: &Server<'_>, connection: &GattConnection<'_, '_, DefaultPacketPool>, storage: &mut MapStorageRegion<'_>, mut on_bond: impl FnMut(BondInformation)) -> Result<(), Error> {
+
+    let mut data_buffer = [0; 32];
+
     loop {
         // Was ist's für ein Ereignis
         let event = match connection.next().await {
             GattConnectionEvent::Disconnected { reason } => {
-                println!("[GATT] disconnected: {reason:?}");
+                println!("[GATT]: disconnected: {reason:?}");
                 return Ok(());
             }
             GattConnectionEvent::Gatt { event: GattEvent::Read(event) } if event.handle() == server.battery_service.handle => {
-                // Akku auslesen (steht im Service drin. Wir brauchen nichts "auslesen", sondern nur den Wert zurückgeben, den wir schon kennen)
-                println!("[GATT] Reading battery level: {level:?}", level = server.get(&server.battery_service.level));
+                // Akku auslesen (steht im Service drin. Wir brauchen nichts "auslesen", sondern nur den Wert zurückzugeben, den wir schon kennen)
+                println!("[GATT]: Reading battery level: {level:?}", level = server.get(&server.battery_service.level));
                 Some(GattEvent::Read(event))
             }
             GattConnectionEvent::Gatt { event: GattEvent::Write(event) } if event.handle() == server.battery_service.handle => {
                 // Akkuwert kann man nicht schreiben, aber zur Demo kann man's ja mal versuchen
-                println!("[GATT] Writing battery level: {level:?}", level = server.get(&server.battery_service.level));
+                println!("[GATT]: Writing battery level: {level:?}", level = server.get(&server.battery_service.level));
                 Some(GattEvent::Write(event))
             }
-            GattConnectionEvent::PairingComplete { bond, security_level } => {
+            GattConnectionEvent::PairingComplete { bond: Some(bond), .. } => {
                 // Kopplungsinformation in persistenten Speicher übertragen
+                println!("[BLE]: Stored bond information: {bond:?}");
+
+                on_bond(bond.clone());
+
+                let bond: StoredBondInformation = bond.into();
+                storage::store_new_bond(storage, bond).await;
+
                 continue;
             }
             _ => None,
@@ -202,7 +216,7 @@ async fn drive_hci_events(server: &Server<'_>, connection: &GattConnection<'_, '
         // Passiert i.d.R. automatisch, aber ist trotzdem ein Best Practice, weil man sich explizid nicht auf das Verhalten des Frameworks verlassen soll.
         match event.map(GattEvent::accept) {
             Some(Ok(reply)) => reply.send().await,
-            Some(Err(err)) => println!("[GATT] Error sending reply: {err:?}"),
+            Some(Err(err)) => println!("[GATT]: Error sending reply: {err:?}"),
             None => {}
         }
     }

@@ -1,7 +1,7 @@
 [package]
 name = "fernbedienung-firwmware"
 version = "0.1.0"
-edition = "2021" # Use 2021 unless you specifically need 2024 features
+edition = "2024"
 
 [dependencies]
 

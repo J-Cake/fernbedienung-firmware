@@ -5,38 +5,57 @@ extern crate alloc;
 mod ble;
 mod config;
 mod key;
+pub mod storage;
 
-use crate::key::ButtonMap;
-use crate::key::ButtonState;
-use crate::key::BUTTON_MAP;
-use crate::key::INTERRUPT_NOTIFIER;
+use crate::{
+    key::BUTTON_MAP,
+    key::ButtonState,
+    key::ButtonMap,
+    key::INTERRUPT_NOTIFIER
+};
 use alloc::format;
-use core::panic::PanicInfo;
+use core::{
+    ops::Deref,
+    ops::DerefMut,
+    panic::PanicInfo
+};
 use embassy_embedded_hal::adapter::BlockingAsync;
 use embassy_futures::join::join;
-use esp_bootloader_esp_idf::partitions::DataPartitionSubType;
-use esp_bootloader_esp_idf::partitions::FlashRegion;
-use esp_bootloader_esp_idf::partitions::PartitionType;
-use esp_hal::clock::CpuClock;
-use esp_hal::gpio::Event;
-use esp_hal::gpio::Input;
-use esp_hal::gpio::InputConfig;
-use esp_hal::gpio::Io;
-use esp_hal::gpio::Level;
-use esp_hal::gpio::Output;
-use esp_hal::gpio::OutputConfig;
-use esp_hal::gpio::Pull;
-use esp_hal::handler;
-use esp_hal::interrupt::software::SoftwareInterruptControl;
-use esp_hal::riscv;
-use esp_hal::riscv::_export::critical_section;
+use esp_bootloader_esp_idf::{
+    partitions::DataPartitionSubType,
+    partitions::FlashRegion,
+    partitions::PartitionType
+};
+use esp_hal::{
+    clock::CpuClock,
+    gpio::Event,
+    gpio::Input,
+    gpio::InputConfig,
+    gpio::Io,
+    gpio::Level,
+    gpio::Output,
+    gpio::OutputConfig,
+    gpio::Pull,
+    handler,
+    interrupt::software::SoftwareInterruptControl,
+    riscv,
+    riscv::_export::critical_section
+};
 use esp_println::println;
 use esp_radio::ble::controller::BleConnector;
 use esp_storage::FlashStorage;
-use sequential_storage::cache::NoCache;
-use sequential_storage::map::MapConfig;
-use sequential_storage::map::MapStorage;
-use trouble_host::prelude::*;
+use sequential_storage::{
+    cache::NoCache,
+    map::MapConfig,
+    map::PostcardValue,
+    map::MapStorage
+};
+use serde::Deserialize;
+use serde::Serialize;
+use trouble_host::{
+    prelude,
+    prelude::*
+};
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -69,17 +88,13 @@ fn interrupt_handler() {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    critical_section::with(|cs| {
+    // critical_section::with(|_| {
         println!("Panic! {:?}", info);
         loop {
             riscv::asm::wfi();
         }
-    })
+    // })
 }
-
-pub(crate) type Storage<'a> = BlockingAsync<FlashRegion<'a, FlashStorage<'a>>>;
-pub(crate) type MapStorageRegion<'a> = MapStorage<StorageKey, Storage<'a>, NoCache>;
-pub(crate) type StorageKey = u16;
 
 const PARTITION_NAME: &str = env!("NVS_PARTITION_NAME");
 
