@@ -6,6 +6,7 @@ use embassy_sync::channel::Channel;
 use esp_hal::gpio::Input;
 use esp_hal::riscv::_export::critical_section;
 use esp_hal::riscv::_export::critical_section::Mutex;
+use esp_println::println;
 use crate::key;
 
 pub(crate) type ButtonCode = u8;

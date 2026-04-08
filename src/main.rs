@@ -20,38 +20,34 @@ use core::{
     panic::PanicInfo
 };
 use embassy_embedded_hal::adapter::BlockingAsync;
-use embassy_futures::join::join;
+use embassy_futures::join::{join, join3};
+use embassy_time::Duration;
 use esp_bootloader_esp_idf::{
     partitions::DataPartitionSubType,
     partitions::FlashRegion,
     partitions::PartitionType
 };
-use esp_hal::{
-    clock::CpuClock,
-    gpio::Event,
-    gpio::Input,
-    gpio::InputConfig,
-    gpio::Io,
-    gpio::Level,
-    gpio::Output,
-    gpio::OutputConfig,
-    gpio::Pull,
-    handler,
-    interrupt::software::SoftwareInterruptControl,
-    riscv,
-    riscv::_export::critical_section
-};
+use esp_hal::clock::CpuClock;
+use esp_hal::gpio::{DriveMode, Event};
+use esp_hal::gpio::Input;
+use esp_hal::gpio::InputConfig;
+use esp_hal::gpio::Io;
+use esp_hal::gpio::Level;
+use esp_hal::gpio::Output;
+use esp_hal::gpio::OutputConfig;
+use esp_hal::gpio::Pull;
+use esp_hal::handler;
+use esp_hal::interrupt::software::SoftwareInterruptControl;
+use esp_hal::riscv;
+use esp_hal::riscv::_export::critical_section;
 use esp_println::println;
 use esp_radio::ble::controller::BleConnector;
 use esp_storage::FlashStorage;
 use sequential_storage::{
     cache::NoCache,
     map::MapConfig,
-    map::PostcardValue,
     map::MapStorage
 };
-use serde::Deserialize;
-use serde::Serialize;
 use trouble_host::{
     prelude,
     prelude::*
@@ -119,6 +115,12 @@ const PARTITION_NAME: &str = env!("NVS_PARTITION_NAME");
 /// Wir haben absolute Vollmacht über das System, und entsprechend viele Möglichkeiten sachen Kaputt zu machen.
 /// Es herrscht absolute Vorsicht!)
 /// 6. Starte das Bluetooth System
+use esp_hal::ledc::channel::{ChannelHW, ChannelIFace};
+use esp_hal::ledc::LowSpeed;
+use esp_hal::ledc::timer::TimerIFace;
+use esp_hal::peripherals::LEDC;
+use esp_hal::time::Rate;
+
 #[esp_rtos::main]
 async fn main(spawner: embassy_executor::Spawner) -> ! {
     // Setze die CPU auf geringe Taktfrequenz. Wir brauchen nicht viel
@@ -168,8 +170,9 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     // Initialisere unseren Schlüssel/Wert Speichersystem mit Abnutzungsverteilung
     let mut map = MapStorage::new(BlockingAsync::new(nvs.as_embedded_storage(&mut storage)), MapConfig::new(0..nvs.len()), NoCache::new());
 
-    // LED in Ausgabemodus setzen
+    // `LED` (GPIO8) Konfigurieren
     let mut led = Output::new(peripherals.GPIO8, Level::High, OutputConfig::default().with_pull(Pull::Up));
+    let mut ledc = esp_hal::ledc::Ledc::new(peripherals.LEDC);
 
     // `BOOT` Button auf der Entwicklungsplatine in Eingabemodus setzten und beim Drücken eine Unterbrechung auslösen lassen.
     let mut button = Input::new(peripherals.GPIO9, InputConfig::default().with_pull(Pull::Up));
@@ -186,10 +189,43 @@ async fn main(spawner: embassy_executor::Spawner) -> ! {
     let ble_controller = ExternalController::<_, 20>::new(connector);
 
     // Starte das Bluetoothsystem und lausche Knopfdrücke gleichzeitig ab
-    join(key::read_keys(), ble::run(ble_controller, rng, &mut map))
+    join3(key::read_keys(), ble::run(ble_controller, rng, &mut map), begin_ready_indicator(&mut ledc, &mut led))
         .await.1.expect("Failed to start BLE stack");
 
     loop {
         riscv::asm::wfi();
+    }
+}
+
+async fn begin_ready_indicator(ledc: &mut esp_hal::ledc::Ledc<'_>, led: &mut Output<'_>) {
+    use esp_hal::ledc::channel;
+    use esp_hal::ledc::timer;
+    use esp_hal::ledc::LowSpeed;
+
+    ledc.set_global_slow_clock(esp_hal::ledc::LSGlobalClkSource::APBClk);
+    let mut lstimer0 = ledc.timer::<LowSpeed>(timer::Number::Timer0);
+    lstimer0
+        .configure(timer::config::Config {
+            duty: timer::config::Duty::Duty5Bit,
+            clock_source: timer::LSClockSource::APBClk,
+            frequency: Rate::from_khz(24),
+        })
+        .unwrap();
+
+    let mut channel0 = ledc.channel(channel::Number::Channel0, led);
+    channel0
+        .configure(channel::config::Config {
+            timer: &lstimer0,
+            duty_pct: 10,
+            drive_mode: DriveMode::PushPull,
+        })
+        .unwrap();
+
+    let mut loops = 0;
+    loop {
+        let duty_pct = ((((loops % 100) as f32 / 100.0) - 0.5) * 2.0).abs();
+        channel0.set_duty((100.0 * duty_pct) as u8).unwrap();
+        embassy_time::Timer::after_millis(25).await;
+        loops = (loops + 1) % u64::MAX;
     }
 }

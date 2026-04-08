@@ -31,10 +31,7 @@ struct BatteryService {
     status: bool,
 }
 
-static DESC: [u8; 67] = [
-    5u8, 1u8, 9u8, 6u8, 161u8, 1u8, 5u8, 7u8, 25u8, 224u8, 41u8, 231u8, 21u8, 0u8, 37u8, 1u8, 117u8, 1u8, 149u8, 8u8, 129u8, 2u8, 21u8, 0u8, 38u8, 255u8, 0u8, 117u8, 8u8, 149u8, 1u8, 129u8, 3u8, 5u8, 8u8, 25u8, 1u8, 41u8, 5u8, 37u8, 1u8, 117u8, 1u8,
-    149u8, 5u8, 145u8, 2u8, 149u8, 3u8, 145u8, 3u8, 5u8, 7u8, 25u8, 0u8, 41u8, 221u8, 38u8, 255u8, 0u8, 117u8, 8u8, 149u8, 6u8, 129u8, 0u8, 192u8,
-];
+static DESC: [u8; 67] = *include_bytes!("../hid.bin");
 
 #[gatt_service(uuid = service::HUMAN_INTERFACE_DEVICE)]
 pub(crate) struct HidService {
@@ -78,11 +75,13 @@ pub(crate) async fn run(controller: impl Controller, mut rng: esp_hal::rng::Trng
         .set_random_generator_seed(&mut rng);
 
     for profile in list_known_profiles(map).await {
-        println!("[BLE]: Successfully loaded bond {mac:?}", mac=profile.identity.bd_addr);
+        let mac = profile.identity.bd_addr.clone();
 
         if let Err(err) = stack.add_bond_information(profile.into()) {
             println!("[BLE]: Failed to load bond profile: {err:?}");
         };
+
+        println!("[BLE]: Successfully loaded bond {:x}:{:x}:{:x}:{:x}:{:x}:{:x}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     }
 
     let mut host = stack.build();
@@ -97,7 +96,6 @@ pub(crate) async fn run(controller: impl Controller, mut rng: esp_hal::rng::Trng
     join(bluetooth_services(host.runner), handle_connections(&mut host.peripheral, &server, map, |bond| {
         stack.add_bond_information(bond).expect("[BLE]: Could not initialise bond information");
     })).await;
-
 
     Ok(())
 }
@@ -253,6 +251,8 @@ async fn worker(server: &Server<'_>, connection: &GattConnection<'_, '_, Default
         ];
 
         // Keycodes abschicken
-        server.hid_service.input_keyboard.notify(connection, &hid_report).await.ok();
+        if let Err(err) = server.hid_service.input_keyboard.notify(connection, &hid_report).await {
+            println!("[BLE]: Error notifying keyboard input: {err:?}");
+        }
     }
 }
